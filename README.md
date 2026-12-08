@@ -38,6 +38,7 @@ Cách hoạt động:
 - Ván tiếp theo tự chia sau 6 giây.
 - Người rớt mạng giữa ván bị tự fold và ngồi ngoài các ván sau.
 - Khi chỉ còn một người có chip, cả phòng quay về phòng chờ để chơi lại.
+- **Chat:** trong phòng chờ có khung chat bên phải. Trong bàn, bấm `Enter` để gõ (`Enter` gửi, `Esc` huỷ). Tin nhắn hiện thành bong bóng thoại trên ghế người gửi, và 3 tin gần nhất hiện ở góc dưới trái. Font của game chỉ có chữ không dấu, nên tiếng Việt được tự bỏ dấu ("chào cả nhà" thành "chao ca nha"). Mỗi người gửi tối đa 100 ký tự một tin, và hai tin phải cách nhau ít nhất 0,7 giây.
 
 Server dùng TCP thuần, không mã hóa. Nếu chơi qua internet, máy chạy server phải mở cổng (port forward hoặc VPS).
 

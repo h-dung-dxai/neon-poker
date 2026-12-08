@@ -559,8 +559,8 @@ impl Field {
             self.focused = Rect::new(x, y, w, h).contains(mouse_position().into());
         }
         if self.focused {
-            for c in typed.chars().filter(|c| c.is_ascii_graphic() || *c == ' ') {
-                if self.text.len() < self.max {
+            for c in typed.chars().filter(|c| !c.is_control()) {
+                if self.text.chars().count() < self.max {
                     self.text.push(c);
                 }
             }
@@ -568,10 +568,16 @@ impl Field {
                 self.text.pop();
             }
         }
-        text_center(label, x + w / 2.0, y - 10.0, 24.0, LIGHTGRAY);
+        if !label.is_empty() {
+            text_center(label, x + w / 2.0, y - 10.0, 24.0, LIGHTGRAY);
+        }
         panel(x, y, w, h, if self.focused { Color::new(0.24, 0.18, 0.34, 1.0) } else { DARK });
         let caret = if self.focused && (t * 2.0) as i32 % 2 == 0 { "_" } else { "" };
-        text_center(&format!("{}{}", self.text, caret), x + w / 2.0, y + 38.0, 32.0, WHITE);
+        // the font is ASCII only: show what the server will turn the text into; keep the tail in view
+        let shown: String = net::strip_accents(&self.text).chars().filter(|c| c.is_ascii()).collect();
+        let fit = ((w - 30.0) / 16.0) as usize;
+        let tail: String = shown.chars().skip(shown.chars().count().saturating_sub(fit)).collect();
+        text_center(&format!("{}{}", tail, caret), x + w / 2.0, y + 38.0, 32.0, WHITE);
     }
 }
 
@@ -612,7 +618,8 @@ fn draw_table(tb: &Table, fx: &Fx, tex: &[Texture2D], t: f32, busy: bool, timer:
 }
 
 /// Your betting buttons; returns the chosen action.
-fn controls(tb: &Table, raise_to: &mut i32, ok: bool) -> Option<Action> {
+fn controls(tb: &Table, raise_to: &mut i32, ok: bool, keys: bool) -> Option<Action> {
+    let key = |k| keys && is_key_pressed(k);
     let me = &tb.players[0];
     let to_call = tb.current_bet - me.bet;
     let max = me.chips + me.bet;
@@ -629,17 +636,17 @@ fn controls(tb: &Table, raise_to: &mut i32, ok: bool) -> Option<Action> {
         c => format!("CALL {}", c),
     };
     let mut action = None;
-    if button(330.0, 640.0, 150.0, 56.0, "FOLD", RED, ok) || (ok && is_key_pressed(KeyCode::F)) {
+    if button(330.0, 640.0, 150.0, 56.0, "FOLD", RED, ok) || (ok && key(KeyCode::F)) {
         action = Some(Action::Fold);
     }
-    if button(495.0, 640.0, 200.0, 56.0, &call_label, TEAL, ok) || (ok && is_key_pressed(KeyCode::C)) {
+    if button(495.0, 640.0, 200.0, 56.0, &call_label, TEAL, ok) || (ok && key(KeyCode::C)) {
         action = Some(Action::Call);
     }
     if button(710.0, 640.0, 50.0, 56.0, "-", DARK, can_raise) {
         *raise_to = (*raise_to - tb.bb).max(min);
     }
     let raise_label = if *raise_to == max { "ALL IN".to_string() } else { format!("RAISE {}", raise_to) };
-    if button(770.0, 640.0, 220.0, 56.0, &raise_label, ORANGE, can_raise) || (can_raise && is_key_pressed(KeyCode::R)) {
+    if button(770.0, 640.0, 220.0, 56.0, &raise_label, ORANGE, can_raise) || (can_raise && key(KeyCode::R)) {
         action = Some(Action::RaiseTo(*raise_to));
     }
     if button(1000.0, 640.0, 50.0, 56.0, "+", DARK, can_raise) {
@@ -649,6 +656,46 @@ fn controls(tb: &Table, raise_to: &mut i32, ok: bool) -> Option<Action> {
         action = Some(Action::RaiseTo(max));
     }
     action
+}
+
+// ---------------------------------------------------------------- chat
+
+const CHAT_KEEP: usize = 50;
+
+/// Greedy word wrap at `width` characters; over-long words are cut.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![];
+    let mut cur = String::new();
+    for word in text.split(' ') {
+        let chars: Vec<char> = word.chars().collect();
+        for piece in chars.chunks(width.max(1)) {
+            let piece: String = piece.iter().collect();
+            if !cur.is_empty() && cur.chars().count() + 1 + piece.chars().count() > width {
+                lines.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(&piece);
+        }
+    }
+    lines.push(cur);
+    lines
+}
+
+/// Speech bubble over a seat for chat lines said at the table.
+fn draw_bubble(seat: Vec2, text: &str, age: f32) {
+    let short: String = if text.len() > 30 { format!("{}...", &text[..27]) } else { text.to_string() };
+    let pop = if age < 0.12 { 0.85 + age } else { 1.0 };
+    let size = 22.0 * pop;
+    let w = measure_text(&short, None, size as u16, 1.0).width + 24.0;
+    let below = seat.y < 150.0;
+    let y = if below { seat.y + 52.0 } else { seat.y - 92.0 };
+    let x = (seat.x - w / 2.0).clamp(6.0, 1274.0 - w);
+    let (tip_y, base_y) = if below { (y - 10.0, y) } else { (y + 44.0, y + 34.0) };
+    draw_triangle(vec2(seat.x - 8.0, base_y), vec2(seat.x + 8.0, base_y), vec2(seat.x, tip_y), INK);
+    panel(x, y, w, 34.0, Color::from_rgba(246, 238, 222, 255));
+    draw_text(&short, x + 12.0, y + 24.0, size, INK);
 }
 
 // ---------------------------------------------------------------- main loop
@@ -680,6 +727,9 @@ async fn main() {
     let mut name_f = Field::new(&name, net::NAME_MAX);
     let mut server_f = Field::new(&server, 64);
     let mut code_f = Field::new("", 6);
+    let mut chat_f = Field::new("", net::CHAT_MAX);
+    let mut chat: Vec<(String, String)> = vec![]; // (from, text)
+    let mut bubbles: Vec<(String, String, f32)> = vec![]; // (from, text, said at)
     let mut screen = if name.is_empty() && shot.is_none() { Screen::Profile } else { Screen::Menu };
     let mut diff = Diff::Medium;
     let mut n_ai = std::env::var("NEON_SHOT_AI").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 5);
@@ -698,7 +748,7 @@ async fn main() {
         let dt = get_frame_time();
         let t = get_time() as f32;
         let typed: String = std::iter::from_fn(get_char_pressed).collect();
-        let typing = name_f.focused || server_f.focused || code_f.focused;
+        let typing = name_f.focused || server_f.focused || code_f.focused || chat_f.focused;
         if is_key_pressed(KeyCode::M) && !typing {
             sfx::toggle_mute();
         }
@@ -720,8 +770,19 @@ async fn main() {
                     turn_secs = secs_left;
                     state_at = t;
                 }
+                S2C::Chat { from, text } => {
+                    sfx::play(Snd::Click);
+                    bubbles.push((from.clone(), text.clone(), t));
+                    chat.push((from, text));
+                    if chat.len() > CHAT_KEEP {
+                        chat.remove(0);
+                    }
+                }
+                S2C::Error(e) if matches!(screen, Screen::Lobby { .. } | Screen::Table) => chat.push(("SERVER".into(), e)),
                 S2C::Error(e) => error = e,
                 S2C::Disconnected => {
+                    chat.clear();
+                    chat_f.focused = false;
                     client = None;
                     table = None;
                     error = "DISCONNECTED FROM SERVER".into();
@@ -756,6 +817,7 @@ async fn main() {
 
         let mut start_local = shot.is_some() && table.is_none();
         let mut next: Option<Screen> = None;
+        let mut drop_table = false;
         match &mut screen {
             Screen::Menu => {
                 fan(t);
@@ -822,12 +884,14 @@ async fn main() {
                     }
                 };
                 if button(440.0, 250.0, 400.0, 70.0, "CREATE ROOM", ORANGE, true) {
+                    chat.clear();
                     send(C2S::Create { name: name_f.text.clone() }, &mut client, &mut error);
                 }
                 code_f.text = code_f.text.to_uppercase();
                 code_f.ui(440.0, 380.0, 250.0, "ROOM CODE", &typed, t);
                 let can_join = code_f.text.len() == 6;
                 if button(705.0, 380.0, 135.0, 56.0, "JOIN", TEAL, can_join) || (can_join && code_f.focused && is_key_pressed(KeyCode::Enter)) {
+                    chat.clear();
                     send(C2S::Join { name: name_f.text.clone(), code: code_f.text.clone() }, &mut client, &mut error);
                 }
                 text_center(&error, 640.0, 480.0, 26.0, RED);
@@ -860,6 +924,23 @@ async fn main() {
                     }
                     client = None;
                     next = Some(Screen::Online);
+                }
+                // chat column on the right
+                panel(960.0, 220.0, 300.0, 380.0, Color::new(0.10, 0.08, 0.16, 0.92));
+                text_center("CHAT", 1110.0, 250.0, 26.0, LIGHTGRAY);
+                let me = &players[*you];
+                let lines: Vec<(String, bool)> = chat
+                    .iter()
+                    .flat_map(|(from, text)| wrap(&format!("{from}: {text}"), 24).into_iter().map(move |l| (l, from == me)))
+                    .collect();
+                for (k, (line, mine)) in lines.iter().skip(lines.len().saturating_sub(9)).enumerate() {
+                    draw_text(line, 975.0, 285.0 + k as f32 * 26.0, 22.0, if *mine { TEAL } else { WHITE });
+                }
+                chat_f.ui(970.0, 530.0, 280.0, "", &typed, t);
+                if chat_f.focused && is_key_pressed(KeyCode::Enter) && !chat_f.text.trim().is_empty() {
+                    if let Some(c) = client.as_mut() {
+                        c.send(&C2S::Chat(std::mem::take(&mut chat_f.text)));
+                    }
                 }
                 let is_host = host == you;
                 let label = if is_host { "START" } else { "WAITING FOR HOST" };
@@ -894,7 +975,7 @@ async fn main() {
                         c.send(&C2S::Leave);
                     }
                     let was_online = client.take().is_some();
-                    table = None;
+                    drop_table = true;
                     next = Some(if was_online { Screen::Online } else { Screen::Menu });
                 } else if let Some(msg) = tb.hand_over.as_ref().filter(|_| !busy) {
                     let pulse = 1.0 + (t * 5.0).sin() * 0.04;
@@ -917,7 +998,7 @@ async fn main() {
                             let (title, col) = if busted { ("BUSTED", RED) } else { ("TABLE CLEARED!", GOLD) };
                             text_center(title, 640.0, 330.0, 100.0 * pulse, col);
                             if button(540.0, 640.0, 200.0, 56.0, "MENU", PLUM, true) {
-                                table = None;
+                                drop_table = true;
                                 next = Some(Screen::Menu);
                             }
                         } else if button(540.0, 640.0, 200.0, 56.0, "NEXT HAND", TEAL, true) || is_key_pressed(KeyCode::Enter) {
@@ -936,7 +1017,7 @@ async fn main() {
                         }
                     }
                 } else if tb.hand_over.is_none() {
-                    if let Some(a) = controls(tb, &mut raise_to, !busy) {
+                    if let Some(a) = controls(tb, &mut raise_to, !busy, !chat_f.focused) {
                         match client.as_mut() {
                             Some(c) => c.send(&C2S::Act(a)),
                             None => tb.act(a),
@@ -944,11 +1025,48 @@ async fn main() {
                         ai_timer = 0.0;
                     }
                 }
+                if online {
+                    bubbles.retain(|b| t - b.2 < 4.0);
+                    for (from, text, at) in &bubbles {
+                        if let Some(i) = tb.players.iter().position(|p| &p.name == from) {
+                            draw_bubble(seat_center(i, tb.players.len() - 1), text, t - at);
+                        }
+                    }
+                    if !chat.is_empty() {
+                        draw_rectangle(12.0, 632.0, 310.0, 74.0, Color::new(0.0, 0.0, 0.0, 0.45));
+                        for (k, (from, text)) in chat.iter().skip(chat.len().saturating_sub(3)).enumerate() {
+                            let line: String = format!("{from}: {text}").chars().take(30).collect();
+                            draw_text(&line, 20.0, 652.0 + k as f32 * 22.0, 20.0, WHITE);
+                        }
+                    } else {
+                        draw_text("ENTER: CHAT", 20.0, 700.0, 20.0, Color::new(1.0, 1.0, 1.0, 0.5));
+                    }
+                    if chat_f.focused {
+                        if is_key_pressed(KeyCode::Escape) {
+                            chat_f.focused = false;
+                        } else if is_key_pressed(KeyCode::Enter) {
+                            if !chat_f.text.trim().is_empty() {
+                                if let Some(c) = client.as_mut() {
+                                    c.send(&C2S::Chat(std::mem::take(&mut chat_f.text)));
+                                }
+                            }
+                            chat_f.focused = false;
+                        }
+                    } else if is_key_pressed(KeyCode::Enter) {
+                        chat_f.focused = true;
+                    }
+                    if chat_f.focused {
+                        chat_f.ui(12.0, 570.0, 310.0, "", &typed, t);
+                    }
+                }
                 draw_fx_overlay(&fx, t);
             }
         }
         if let Some(n) = next {
             screen = n;
+        }
+        if drop_table {
+            table = None;
         }
         if start_local {
             let names: Vec<String> = std::iter::once(net::clean_name(&name_f.text))
@@ -982,5 +1100,17 @@ fn continue_frame(_t: f32) {
     while y < 740.0 {
         draw_line(-20.0, y, 1300.0, y, 1.0, Color::new(0.0, 0.0, 0.0, 0.10));
         y += 3.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap;
+
+    #[test]
+    fn wraps_words_and_cuts_long_ones() {
+        assert_eq!(wrap("ALICE: hello there friend", 12), vec!["ALICE: hello", "there friend"]);
+        assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("", 5), vec![""]);
     }
 }

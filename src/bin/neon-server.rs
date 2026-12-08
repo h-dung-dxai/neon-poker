@@ -9,12 +9,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use macroquad::rand;
-use neon_poker::net::{clean_name, view_for, C2S, MAX_SEATS, S2C};
+use neon_poker::net::{clean_chat, clean_name, view_for, C2S, MAX_SEATS, S2C};
 use neon_poker::poker::{Action, Diff, Table};
 
 const TURN: Duration = Duration::from_secs(30);
 const BETWEEN_HANDS: Duration = Duration::from_secs(6);
 const MAX_LINE: u64 = 4096;
+const CHAT_GAP: Duration = Duration::from_millis(700); // anti-spam: min time between messages
 
 struct Seat {
     id: u64,
@@ -69,6 +70,7 @@ fn handle(stream: TcpStream, rooms: Rooms, id: u64) {
     });
     let mut reader = BufReader::new(stream);
     let mut room: Option<String> = None;
+    let mut last_chat = Instant::now() - CHAT_GAP;
     loop {
         let mut line = String::new();
         match reader.by_ref().take(MAX_LINE).read_line(&mut line) {
@@ -132,6 +134,20 @@ fn handle(stream: TcpStream, rooms: Rooms, id: u64) {
                             t.act(a);
                             settle(r);
                             broadcast(r, code);
+                        }
+                    }
+                }
+            }
+            (C2S::Chat(text), Some(code)) => {
+                if let (Some(r), Some(text)) = (rooms.get(code), clean_chat(&text)) {
+                    if last_chat.elapsed() < CHAT_GAP {
+                        let _ = tx.send(S2C::Error("SLOW DOWN".into()));
+                    } else if let Some(me) = r.seats.iter().find(|s| s.id == id) {
+                        last_chat = Instant::now();
+                        for s in &r.seats {
+                            if let Some(tx) = &s.tx {
+                                let _ = tx.send(S2C::Chat { from: me.name.clone(), text: text.clone() });
+                            }
                         }
                     }
                 }
