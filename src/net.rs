@@ -51,39 +51,22 @@ pub fn view_for(t: &Table, seat: usize) -> Table {
     v
 }
 
-/// Vietnamese letters to their plain base letter ("Dũng" -> "Dung"): the pixel font is ASCII only.
-pub fn strip_accents(s: &str) -> String {
-    const GROUPS: [(&str, char); 7] = [
-        ("àáạảãâầấậẩẫăằắặẳẵ", 'a'),
-        ("èéẹẻẽêềếệểễ", 'e'),
-        ("ìíịỉĩ", 'i'),
-        ("òóọỏõôồốộổỗơờớợởỡ", 'o'),
-        ("ùúụủũưừứựửữ", 'u'),
-        ("ỳýỵỷỹ", 'y'),
-        ("đ", 'd'),
-    ];
-    s.chars()
-        .map(|c| {
-            let lower = c.to_lowercase().next().unwrap_or(c);
-            match GROUPS.iter().find(|(g, _)| g.contains(lower)) {
-                Some(&(_, base)) if c.is_uppercase() => base.to_ascii_uppercase(),
-                Some(&(_, base)) => base,
-                None => c,
-            }
-        })
-        .collect()
+/// Letters the embedded VT323 font has: Latin-1, Latin Extended-A and all of Vietnamese.
+fn is_font_letter(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '\u{C0}'..='\u{17E}' | '\u{1A0}' | '\u{1A1}' | '\u{1AF}' | '\u{1B0}' | '\u{1EA0}'..='\u{1EF9}') && c.is_alphabetic()
 }
 
 /// Chat text the font can draw, at most CHAT_MAX chars; None if nothing is left.
 pub fn clean_chat(s: &str) -> Option<String> {
-    let t: String = strip_accents(s).chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+    let t: String = s.chars().filter(|&c| c.is_ascii_graphic() || c == ' ' || is_font_letter(c)).collect();
     let t: String = t.trim().chars().take(CHAT_MAX).collect();
     (!t.is_empty()).then_some(t)
 }
 
 /// Keeps what the pixel font can draw; never empty.
 pub fn clean_name(s: &str) -> String {
-    let n: String = strip_accents(s).chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '_').collect();
+    let n: String = s.chars().filter(|&c| is_font_letter(c) || c == ' ' || c == '_').collect();
     let n: String = n.trim().chars().take(NAME_MAX).collect();
     let n = n.trim_end().to_uppercase();
     if n.is_empty() { "PLAYER".into() } else { n }
@@ -167,12 +150,14 @@ mod tests {
         assert_eq!(clean_name("  bob\n<script>"), "BOBSCRIPT");
         assert_eq!(clean_name("\u{1F600}"), "PLAYER");
         assert_eq!(clean_name("abcdefghijklmnop").len(), NAME_MAX);
-        assert_eq!(clean_name("Dũng"), "DUNG");
+        assert_eq!(clean_name("Dũng"), "DŨNG");
+        assert_eq!(clean_name("nguyễn ơi"), "NGUYỄN ƠI");
     }
 
     #[test]
     fn chat_is_cleaned() {
-        assert_eq!(clean_chat("  Chào cả nhà, ĐI ĐÂU? 😀 ").as_deref(), Some("Chao ca nha, DI DAU?"));
+        assert_eq!(clean_chat("  Chào cả nhà, ĐI ĐÂU? 😀 ").as_deref(), Some("Chào cả nhà, ĐI ĐÂU?"));
+        assert_eq!(clean_chat("x\u{200B}y\u{301}").as_deref(), Some("xy")); // invisible / combining marks dropped
         assert_eq!(clean_chat("\n\t 😀"), None);
         assert_eq!(clean_chat(&"x".repeat(500)).unwrap().len(), CHAT_MAX);
     }

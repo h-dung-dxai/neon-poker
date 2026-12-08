@@ -101,7 +101,7 @@ fn handle(stream: TcpStream, rooms: Rooms, id: u64) {
                     Some(r) => {
                         let mut name = clean_name(&name);
                         while r.seats.iter().any(|s| s.name == name) {
-                            name = format!("{}{}", &name[..name.len().min(8)], rand::gen_range(0, 10));
+                            name = format!("{}{}", name.chars().take(8).collect::<String>(), rand::gen_range(0, 10));
                         }
                         r.seats.push(Seat { id, name, tx: Some(tx.clone()) });
                         broadcast(r, &code);

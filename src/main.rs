@@ -573,10 +573,9 @@ impl Field {
         }
         panel(x, y, w, h, if self.focused { Color::new(0.24, 0.18, 0.34, 1.0) } else { DARK });
         let caret = if self.focused && (t * 2.0) as i32 % 2 == 0 { "_" } else { "" };
-        // the font is ASCII only: show what the server will turn the text into; keep the tail in view
-        let shown: String = net::strip_accents(&self.text).chars().filter(|c| c.is_ascii()).collect();
+        // keep the end of long text in view
         let fit = ((w - 30.0) / 16.0) as usize;
-        let tail: String = shown.chars().skip(shown.chars().count().saturating_sub(fit)).collect();
+        let tail: String = self.text.chars().skip(self.text.chars().count().saturating_sub(fit)).collect();
         text_center(&format!("{}{}", tail, caret), x + w / 2.0, y + 38.0, 32.0, WHITE);
     }
 }
@@ -685,7 +684,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 /// Speech bubble over a seat for chat lines said at the table.
 fn draw_bubble(seat: Vec2, text: &str, age: f32) {
-    let short: String = if text.len() > 30 { format!("{}...", &text[..27]) } else { text.to_string() };
+    let short: String = if text.chars().count() > 30 { format!("{}...", text.chars().take(27).collect::<String>()) } else { text.to_string() };
     let pop = if age < 0.12 { 0.85 + age } else { 1.0 };
     let size = 22.0 * pop;
     let w = measure_text(&short, None, size as u16, 1.0).width + 24.0;
@@ -716,6 +715,10 @@ async fn main() {
     rand::srand(macroquad::miniquad::date::now() as u64);
     let bg = load_material(ShaderSource::Glsl { vertex: VERT, fragment: FRAG }, MaterialParams::default())
         .expect("background shader");
+    // VT323 (SIL OFL, see assets/VT323-OFL.txt): pixel font with full Vietnamese coverage
+    let mut font = load_ttf_font_from_bytes(include_bytes!("../assets/VT323-Regular.ttf")).expect("font");
+    font.set_filter(FilterMode::Nearest);
+    set_default_font(font);
     let (_keep_alive, tex) = bake_cards();
     sfx::init().await;
 
