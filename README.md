@@ -1,6 +1,6 @@
 # Neon Hold'em
 
-Game Texas Hold'em chơi đơn với AI, viết bằng Rust và [macroquad](https://github.com/not-fl3/macroquad). Nền xoáy pixel, vạch quét CRT; bài và chip có hiệu ứng chia, lật, bay. Toàn bộ âm thanh và nhạc nền được tổng hợp bằng code, không dùng file âm thanh.
+Game Texas Hold'em chơi với AI hoặc online với bạn bè (tối đa 6 người một phòng), viết bằng Rust và [macroquad](https://github.com/not-fl3/macroquad). Nền xoáy pixel, vạch quét CRT; bài và chip có hiệu ứng chia, lật, bay. Toàn bộ âm thanh và nhạc nền được tổng hợp bằng code, không dùng file âm thanh.
 
 ![Neon Hold'em](docs/screenshot.png)
 
@@ -12,7 +12,34 @@ Cần Rust (cài bằng [rustup](https://rustup.rs) hoặc `brew install rust`).
 cargo run --release
 ```
 
-Ở menu, chọn độ khó và số đối thủ (1–3), rồi bấm **DEAL ME IN**.
+Lần đầu mở game, bạn nhập **tên người chơi** và địa chỉ server online. Hồ sơ được lưu ở `~/.neon-poker-profile`; muốn sửa thì vào **PROFILE** ở menu.
+
+- **PLAY VS AI:** chọn độ khó và số đối thủ (1–5), rồi bấm **DEAL ME IN**.
+- **PLAY ONLINE:** xem phần dưới.
+
+## Chơi online
+
+Cần một máy chạy server mà mọi người chơi đều kết nối được:
+
+```sh
+cargo run --release --bin neon-server              # mặc định lắng nghe 0.0.0.0:7777
+cargo run --release --bin neon-server 0.0.0.0:9000 # chọn cổng khác
+```
+
+1. Mỗi người chơi điền địa chỉ server (ví dụ `203.0.113.5:7777`) vào PROFILE.
+2. Chủ phòng bấm **CREATE ROOM** và nhận mã phòng 6 ký tự.
+3. Người khác nhập mã vào ô **ROOM CODE** rồi bấm **JOIN** (tối đa 6 người).
+4. Khi có từ 2 người trở lên, chủ phòng bấm **START**.
+
+Cách hoạt động:
+
+- Server giữ toàn bộ ván bài; client chỉ gửi hành động. Bài của người khác không bao giờ được gửi tới máy bạn trước khi lật bài so.
+- Mỗi lượt có 30 giây. Hết giờ thì tự check, hoặc tự fold nếu đang phải theo cược.
+- Ván tiếp theo tự chia sau 6 giây.
+- Người rớt mạng giữa ván bị tự fold và ngồi ngoài các ván sau.
+- Khi chỉ còn một người có chip, cả phòng quay về phòng chờ để chơi lại.
+
+Server dùng TCP thuần, không mã hóa. Nếu chơi qua internet, máy chạy server phải mở cổng (port forward hoặc VPS).
 
 ## Luật chơi
 
@@ -30,6 +57,7 @@ cargo run --release
 | Cược hết tiền | ALL IN | |
 | Ván tiếp theo | NEXT HAND | `Enter` |
 | Bật/tắt âm thanh | | `M` |
+| Rời bàn | LEAVE (góc trên trái) | |
 
 ## Độ khó AI
 
@@ -44,6 +72,8 @@ AI chia bài ngẫu nhiên nhiều lần (mô phỏng Monte Carlo) để ước 
 ## Cấu trúc code
 
 - [`src/poker.rs`](src/poker.rs): luật chơi, đánh giá bài, chia pot, AI và test. Không có code vẽ.
+- [`src/net.rs`](src/net.rs): giao thức online (mỗi dòng một tin nhắn JSON) và kết nối phía client.
+- [`src/bin/neon-server.rs`](src/bin/neon-server.rs): server phòng chơi.
 - [`src/main.rs`](src/main.rs): giao diện, hiệu ứng, shader nền.
 - [`src/sfx.rs`](src/sfx.rs): tổng hợp hiệu ứng âm thanh và vòng nhạc nền.
 
@@ -57,5 +87,6 @@ Tự chụp màn hình (để kiểm tra giao diện): chạy `NEON_SHOT=out.png
 
 ## Giới hạn
 
-- Blind không tăng dần, chưa chơi mạng.
+- Blind không tăng dần.
+- Online: không vào lại được ván đang chơi sau khi rớt mạng, không vào xem khi phòng đã bắt đầu, kết nối không mã hóa.
 - All-in với số tiền nhỏ hơn mức tăng cược tối thiểu vẫn mở lại quyền tăng cược cho người khác (luật thật thì không).

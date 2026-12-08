@@ -1,7 +1,8 @@
 //! Texas Hold'em rules, hand evaluation and AI. No drawing here.
 use macroquad::rand::{gen_range, ChooseRandom};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Card {
     pub rank: u8, // 2..=14, 14 = Ace
     pub suit: u8, // 0 hearts, 1 diamonds, 2 clubs, 3 spades
@@ -105,19 +106,21 @@ pub fn equity(hole: &[Card], board: &[Card], opps: usize, sims: usize) -> f32 {
     won / sims as f32
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Diff {
     Easy,
     Medium,
     Hard,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Action {
     Fold,
     Call, // also check
     RaiseTo(i32),
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Player {
     pub name: String,
     pub chips: i32,
@@ -129,6 +132,7 @@ pub struct Player {
     pub acted: bool,
     pub last: String,
     pub ai: bool,
+    pub away: bool, // disconnected online player: sits out future hands
 }
 
 impl Player {
@@ -140,8 +144,10 @@ impl Player {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Table {
     pub players: Vec<Player>,
+    #[serde(skip)]
     deck: Vec<Card>,
     pub board: Vec<Card>,
     pub dealer: usize,
@@ -156,13 +162,13 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn new(diff: Diff, n_ai: usize) -> Self {
-        let names = ["YOU", "ROSA", "MAX", "KAI"];
-        let players = names[..=n_ai]
+    /// Seats `names` in order; players from index `ai_from` on are bots.
+    pub fn new(diff: Diff, names: &[String], ai_from: usize) -> Self {
+        let players = names
             .iter()
             .enumerate()
             .map(|(i, n)| Player {
-                name: n.to_string(),
+                name: n.clone(),
                 chips: 1000,
                 hole: vec![],
                 bet: 0,
@@ -171,14 +177,15 @@ impl Table {
                 folded: false,
                 acted: false,
                 last: String::new(),
-                ai: i > 0,
+                ai: i >= ai_from,
+                away: false,
             })
             .collect();
         Table {
             players,
             deck: vec![],
             board: vec![],
-            dealer: n_ai, // first hand moves the button to seat 0
+            dealer: names.len() - 1, // first hand moves the button to seat 0
             turn: 0,
             current_bet: 0,
             min_raise: 20,
@@ -215,7 +222,7 @@ impl Table {
         self.hand_over = None;
         self.showdown = false;
         for p in &mut self.players {
-            p.in_hand = p.chips > 0;
+            p.in_hand = p.chips > 0 && !p.away;
             p.hole = if p.in_hand { self.deck.split_off(self.deck.len() - 2) } else { vec![] };
             p.bet = 0;
             p.total = 0;
@@ -244,7 +251,10 @@ impl Table {
                 self.players[i].folded = true;
                 self.players[i].last = "FOLD".into();
             }
-            Action::RaiseTo(t) if t > self.current_bet && self.players[i].chips > to_call => {
+            Action::RaiseTo(t) if self.players[i].chips > to_call => {
+                // never trust the requested size: at least a min raise, at most all-in
+                let p = &self.players[i];
+                let t = t.max(self.current_bet + self.min_raise).min(p.chips + p.bet);
                 let before = self.current_bet;
                 self.put(i, t - self.players[i].bet);
                 let bet = self.players[i].bet;
@@ -417,6 +427,9 @@ mod tests {
     fn cards(v: &[(u8, u8)]) -> Vec<Card> {
         v.iter().map(|&(rank, suit)| Card { rank, suit }).collect()
     }
+    pub fn names(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("P{i}")).collect()
+    }
     fn name(v: &[(u8, u8)]) -> &'static str {
         hand_name(best(&cards(v)))
     }
@@ -443,7 +456,7 @@ mod tests {
 
     #[test]
     fn bots_conserve_chips() {
-        let mut t = Table::new(Diff::Easy, 3);
+        let mut t = Table::new(Diff::Easy, &names(4), 0);
         for _ in 0..150 {
             if t.players.iter().filter(|p| p.chips > 0).count() < 2 {
                 break;
@@ -462,7 +475,7 @@ mod tests {
 
     #[test]
     fn side_pot() {
-        let mut t = Table::new(Diff::Hard, 2);
+        let mut t = Table::new(Diff::Hard, &names(3), 1);
         t.board = cards(&[(2, 0), (7, 1), (9, 2), (11, 3), (4, 0)]);
         let holes = [cards(&[(14, 0), (14, 1)]), cards(&[(13, 0), (13, 1)]), cards(&[(3, 2), (5, 3)])];
         for (i, (h, tot)) in holes.into_iter().zip([100, 300, 300]).enumerate() {

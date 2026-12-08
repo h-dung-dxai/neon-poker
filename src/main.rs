@@ -1,11 +1,12 @@
-mod poker;
 mod sfx;
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::path::PathBuf;
 
 use macroquad::prelude::*;
-use poker::{Action, Card, Diff, Player, Table};
+use neon_poker::net::{self, Client, C2S, S2C};
+use neon_poker::poker::{self, Action, Card, Diff, Player, Table};
 use sfx::Snd;
 
 const INK: Color = Color::new(0.12, 0.08, 0.18, 1.0);
@@ -249,15 +250,22 @@ fn button(x: f32, y: f32, w: f32, h: f32, label: &str, col: Color, enabled: bool
     clicked
 }
 
-/// AI seat layout: (panel x, panel y, cards x, cards y).
+/// Seat layout for the other players, clockwise from your left: (panel x, panel y, cards x, cards y).
 fn ai_seats(n: usize) -> &'static [(f32, f32, f32, f32)] {
-    const LEFT: (f32, f32, f32, f32) = (40.0, 300.0, 225.0, 285.0);
-    const TOP: (f32, f32, f32, f32) = (440.0, 40.0, 625.0, 30.0);
-    const RIGHT: (f32, f32, f32, f32) = (1070.0, 300.0, 935.0, 285.0);
+    type S = (f32, f32, f32, f32);
+    const LEFT: S = (40.0, 300.0, 225.0, 285.0);
+    const RIGHT: S = (1070.0, 300.0, 935.0, 285.0);
+    const TOP: S = (440.0, 40.0, 625.0, 30.0);
+    const BL: S = (60.0, 450.0, 245.0, 360.0);
+    const TL: S = (60.0, 150.0, 245.0, 140.0);
+    const TR: S = (1050.0, 150.0, 915.0, 140.0);
+    const BR: S = (1050.0, 450.0, 915.0, 360.0);
     match n {
         1 => &[TOP],
         2 => &[LEFT, RIGHT],
-        _ => &[LEFT, TOP, RIGHT],
+        3 => &[LEFT, TOP, RIGHT],
+        4 => &[BL, TL, TR, BR],
+        _ => &[BL, TL, TOP, TR, BR],
     }
 }
 
@@ -272,7 +280,8 @@ fn seat_center(i: usize, n_ai: usize) -> Vec2 {
     }
 }
 
-fn seat_panel(p: &Player, x: f32, y: f32, my_turn: bool, dealer: bool, t: f32) {
+/// `timer`: seconds left on this seat's turn (online only).
+fn seat_panel(p: &Player, x: f32, y: f32, my_turn: bool, dealer: bool, t: f32, timer: Option<f32>) {
     let col = if p.in_hand || p.chips > 0 { DARK } else { Color::new(0.1, 0.1, 0.12, 0.8) };
     panel(x, y, 170.0, 80.0, col);
     if my_turn {
@@ -285,7 +294,13 @@ fn seat_panel(p: &Player, x: f32, y: f32, my_turn: bool, dealer: bool, t: f32) {
         draw_circle(x + 150.0, y + 20.0, 13.0, WHITE);
         text_center("D", x + 150.0, y + 27.0, 22.0, INK);
     }
-    let status = if !p.in_hand && p.chips == 0 {
+    if let Some(left) = timer.filter(|_| my_turn) {
+        let col = if left < 8.0 { RED } else { WHITE };
+        draw_text(&format!("{}s", left.ceil() as i32), x + 118.0, y + 70.0, 24.0, col);
+    }
+    let status = if p.away {
+        "AWAY".to_string()
+    } else if !p.in_hand && p.chips == 0 {
         "OUT".to_string()
     } else if my_turn && p.ai {
         ".".repeat(1 + (t * 3.0) as usize % 3)
@@ -433,6 +448,10 @@ fn update_fx(fx: &mut Fx, tb: &Table, now: f32, dt: f32) {
     let reveal = tb.showdown && now > fx.next_deal + 0.2;
     let (mx, my) = mouse_position();
     for (&(i, j), s) in fx.slots.iter_mut() {
+        let card = if i == BOARD { tb.board.get(j) } else { tb.players[i].hole.get(j) };
+        if let Some(&c) = card {
+            s.face = tex_index(c);
+        }
         let fan = (j as f32 - 0.5) * 0.14;
         let (to, rot, w, up) = if i == BOARD {
             (vec2(640.0 - 160.0 + j as f32 * 80.0, 329.0), 0.0, 70.0, true)
@@ -499,6 +518,152 @@ fn draw_fx_overlay(fx: &Fx, now: f32) {
     }
 }
 
+// ---------------------------------------------------------------- profile
+
+fn profile_path() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".neon-poker-profile")
+}
+
+/// (player name, server address); name is empty before the first save.
+fn load_profile() -> (String, String) {
+    let text = std::fs::read_to_string(profile_path()).unwrap_or_default();
+    let mut lines = text.lines();
+    let name = lines.next().unwrap_or("").to_string();
+    let server = lines.next().filter(|s| !s.is_empty()).unwrap_or(net::DEFAULT_SERVER).to_string();
+    (name, server)
+}
+
+fn save_profile(name: &str, server: &str) {
+    if let Err(e) = std::fs::write(profile_path(), format!("{name}\n{server}\n")) {
+        eprintln!("could not save profile: {e}");
+    }
+}
+
+// ---------------------------------------------------------------- text input
+
+struct Field {
+    text: String,
+    max: usize,
+    focused: bool,
+}
+
+impl Field {
+    fn new(text: &str, max: usize) -> Self {
+        Field { text: text.into(), max, focused: false }
+    }
+
+    /// Draws the box and applies this frame's typing when focused.
+    fn ui(&mut self, x: f32, y: f32, w: f32, label: &str, typed: &str, t: f32) {
+        let h = 56.0;
+        if is_mouse_button_pressed(MouseButton::Left) {
+            self.focused = Rect::new(x, y, w, h).contains(mouse_position().into());
+        }
+        if self.focused {
+            for c in typed.chars().filter(|c| c.is_ascii_graphic() || *c == ' ') {
+                if self.text.len() < self.max {
+                    self.text.push(c);
+                }
+            }
+            if is_key_pressed(KeyCode::Backspace) {
+                self.text.pop();
+            }
+        }
+        text_center(label, x + w / 2.0, y - 10.0, 24.0, LIGHTGRAY);
+        panel(x, y, w, h, if self.focused { Color::new(0.24, 0.18, 0.34, 1.0) } else { DARK });
+        let caret = if self.focused && (t * 2.0) as i32 % 2 == 0 { "_" } else { "" };
+        text_center(&format!("{}{}", self.text, caret), x + w / 2.0, y + 38.0, 32.0, WHITE);
+    }
+}
+
+// ---------------------------------------------------------------- table screen
+
+/// Felt, shoe, pot, seats and cards. `timer` is the online turn clock.
+fn draw_table(tb: &Table, fx: &Fx, tex: &[Texture2D], t: f32, busy: bool, timer: Option<f32>) {
+    draw_ellipse(640.0, 330.0, 545.0, 265.0, 0.0, INK);
+    draw_ellipse(640.0, 330.0, 530.0, 250.0, 0.0, Color::new(0.30, 0.15, 0.22, 1.0));
+    draw_ellipse(640.0, 330.0, 505.0, 228.0, 0.0, Color::new(0.06, 0.30, 0.30, 1.0));
+    for i in 0..5 {
+        let x = 640.0 - 195.0 + i as f32 * 80.0;
+        draw_rectangle_lines(x, 280.0, 70.0, 98.0, 2.0, Color::new(1.0, 1.0, 1.0, 0.15));
+    }
+    for k in 0..4 {
+        let back = Slot { face: 52, pos: DECK - vec2(k as f32, k as f32 * 2.0), rot: 0.0, w: 56.0, flip: 0.0, alpha: 1.0, start: 0.0, launched: true };
+        draw_slot(&back, tex, t);
+    }
+    let pot = tb.pot();
+    if pot > 0 {
+        for k in 0..(pot / 60).clamp(1, 6) {
+            draw_chip(POT + vec2(-70.0, -8.0 - k as f32 * 4.0), [GOLD, RED, TEAL][k as usize % 3]);
+        }
+        text_center(&format!("POT ${}", pot), 660.0, 250.0, 34.0, GOLD);
+    }
+    let active = |i: usize| tb.hand_over.is_none() && !busy && tb.turn == i;
+    for (k, &(px, py, ..)) in ai_seats(tb.players.len() - 1).iter().enumerate() {
+        let i = k + 1;
+        seat_panel(&tb.players[i], px, py, active(i), tb.dealer == i, t, timer);
+    }
+    let me = &tb.players[0];
+    seat_panel(me, ME_PANEL.0, ME_PANEL.1, active(0), tb.dealer == 0, t, timer);
+    draw_fx_cards(fx, tex, t);
+    if me.live() && tb.board.len() >= 3 && !busy {
+        let sc = poker::best(&[&me.hole[..], &tb.board[..]].concat());
+        text_center(poker::hand_name(sc), 640.0, 455.0, 30.0, GOLD);
+    }
+}
+
+/// Your betting buttons; returns the chosen action.
+fn controls(tb: &Table, raise_to: &mut i32, ok: bool) -> Option<Action> {
+    let me = &tb.players[0];
+    let to_call = tb.current_bet - me.bet;
+    let max = me.chips + me.bet;
+    let min = (tb.current_bet + tb.min_raise).min(max);
+    let can_raise = ok && me.chips > to_call;
+    *raise_to = (*raise_to).clamp(min, max);
+    let wheel = mouse_wheel().1;
+    if wheel != 0.0 {
+        *raise_to = (*raise_to + wheel.signum() as i32 * tb.bb).clamp(min, max);
+    }
+    let call_label = match to_call {
+        0 => "CHECK".to_string(),
+        c if c >= me.chips => "ALL IN".to_string(),
+        c => format!("CALL {}", c),
+    };
+    let mut action = None;
+    if button(330.0, 640.0, 150.0, 56.0, "FOLD", RED, ok) || (ok && is_key_pressed(KeyCode::F)) {
+        action = Some(Action::Fold);
+    }
+    if button(495.0, 640.0, 200.0, 56.0, &call_label, TEAL, ok) || (ok && is_key_pressed(KeyCode::C)) {
+        action = Some(Action::Call);
+    }
+    if button(710.0, 640.0, 50.0, 56.0, "-", DARK, can_raise) {
+        *raise_to = (*raise_to - tb.bb).max(min);
+    }
+    let raise_label = if *raise_to == max { "ALL IN".to_string() } else { format!("RAISE {}", raise_to) };
+    if button(770.0, 640.0, 220.0, 56.0, &raise_label, ORANGE, can_raise) || (can_raise && is_key_pressed(KeyCode::R)) {
+        action = Some(Action::RaiseTo(*raise_to));
+    }
+    if button(1000.0, 640.0, 50.0, 56.0, "+", DARK, can_raise) {
+        *raise_to = (*raise_to + tb.bb).min(max);
+    }
+    if button(1065.0, 640.0, 170.0, 56.0, "ALL IN", PLUM, can_raise) {
+        action = Some(Action::RaiseTo(max));
+    }
+    action
+}
+
+// ---------------------------------------------------------------- main loop
+
+enum Screen {
+    Menu,
+    Setup,
+    Profile,
+    Online,
+    Lobby { code: String, players: Vec<String>, host: usize, you: usize, note: String },
+    Table,
+}
+
+const BOT_NAMES: [&str; 5] = ["ROSA", "MAX", "KAI", "NOVA", "JUNO"];
+
 #[macroquad::main(conf)]
 async fn main() {
     rand::srand(macroquad::miniquad::date::now() as u64);
@@ -509,69 +674,207 @@ async fn main() {
 
     // dev aid: NEON_SHOT=/path.png starts a game, saves a screenshot after a few seconds and quits
     let shot = std::env::var("NEON_SHOT").ok();
+    let shot_at: f32 = std::env::var("NEON_SHOT_T").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0);
 
+    let (name, server) = load_profile();
+    let mut name_f = Field::new(&name, net::NAME_MAX);
+    let mut server_f = Field::new(&server, 64);
+    let mut code_f = Field::new("", 6);
+    let mut screen = if name.is_empty() && shot.is_none() { Screen::Profile } else { Screen::Menu };
     let mut diff = Diff::Medium;
-    let mut n_ai = 3;
+    let mut n_ai = std::env::var("NEON_SHOT_AI").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 5);
     let mut table: Option<Table> = None;
+    let mut client: Option<Client> = None;
+    let mut error = String::new();
     let mut fx = Fx::default();
     let mut raise_to = 0;
     let mut ai_timer = 0.0;
     let mut was_my_turn = false;
     let mut ended = false;
+    let mut turn_secs = 0.0;
+    let mut state_at = 0.0;
 
     loop {
         let dt = get_frame_time();
         let t = get_time() as f32;
-        if is_key_pressed(KeyCode::M) {
+        let typed: String = std::iter::from_fn(get_char_pressed).collect();
+        let typing = name_f.focused || server_f.focused || code_f.focused;
+        if is_key_pressed(KeyCode::M) && !typing {
             sfx::toggle_mute();
+        }
+
+        // ---- network ----
+        let msgs = client.as_ref().map(|c| c.poll()).unwrap_or_default();
+        for msg in msgs {
+            match msg {
+                S2C::Lobby { code, players, host, you, note } => {
+                    table = None;
+                    screen = Screen::Lobby { code, players, host, you, note };
+                }
+                S2C::State { table: tb, secs_left } => {
+                    if table.is_none() {
+                        fx = Fx::default();
+                    }
+                    table = Some(tb);
+                    screen = Screen::Table;
+                    turn_secs = secs_left;
+                    state_at = t;
+                }
+                S2C::Error(e) => error = e,
+                S2C::Disconnected => {
+                    client = None;
+                    table = None;
+                    error = "DISCONNECTED FROM SERVER".into();
+                    screen = Screen::Online;
+                }
+            }
         }
 
         fx.shake = (fx.shake - dt).max(0.0);
         let s = fx.shake * 14.0;
         let off = vec2(rand::gen_range(-s, s), rand::gen_range(-s, s));
         set_camera(&Camera2D::from_display_rect(Rect::new(off.x, off.y + 720.0, 1280.0, -720.0)));
-
         gl_use_material(&bg);
         draw_rectangle(-20.0, -20.0, 1320.0, 760.0, WHITE);
         gl_use_default_material();
 
-        let mut start = shot.is_some() && table.is_none();
-        match &mut table {
-            None => {
-                // ---- menu ----
-                for k in 0..5 {
-                    let a = (k as f32 - 2.0) * 0.22 + (t * 1.3).sin() * 0.05;
-                    let piv = vec2(640.0, 820.0);
-                    let c = piv + vec2(a.sin(), -a.cos()) * 210.0;
-                    let face = tex_index(Card { rank: 14 - k as u8, suit: (k % 4) as u8 });
-                    let slot = Slot { face, pos: c, rot: a, w: 90.0, flip: 1.0, alpha: 1.0, start: 0.0, launched: true };
-                    draw_slot(&slot, &tex, t);
+        let title = |sub: &str| {
+            let wob = (t * 2.0).sin() * 6.0;
+            text_center("NEON HOLD'EM", 643.0, 135.0 + wob, 110.0, INK);
+            text_center("NEON HOLD'EM", 640.0, 130.0 + wob, 110.0, GOLD);
+            text_center(sub, 640.0, 185.0, 28.0, WHITE);
+        };
+        let fan = |t: f32| {
+            for k in 0..5 {
+                let a = (k as f32 - 2.0) * 0.22 + (t * 1.3).sin() * 0.05;
+                let c = vec2(640.0, 820.0) + vec2(a.sin(), -a.cos()) * 210.0;
+                let face = tex_index(Card { rank: 14 - k as u8, suit: (k % 4) as u8 });
+                draw_slot(&Slot { face, pos: c, rot: a, w: 90.0, flip: 1.0, alpha: 1.0, start: 0.0, launched: true }, &tex, t);
+            }
+        };
+        let back_panel = || panel(340.0, 220.0, 600.0, 380.0, Color::new(0.10, 0.08, 0.16, 0.92));
+
+        let mut start_local = shot.is_some() && table.is_none();
+        let mut next: Option<Screen> = None;
+        match &mut screen {
+            Screen::Menu => {
+                fan(t);
+                title(&format!("WELCOME, {}", name_f.text));
+                back_panel();
+                if button(440.0, 250.0, 400.0, 70.0, "PLAY VS AI", TEAL, true) {
+                    next = Some(Screen::Setup);
                 }
-                let wob = (t * 2.0).sin() * 6.0;
-                text_center("NEON HOLD'EM", 643.0, 175.0 + wob, 110.0, INK);
-                text_center("NEON HOLD'EM", 640.0, 170.0 + wob, 110.0, GOLD);
-                text_center("Texas Hold'em vs AI  -  $1000 stack, blinds 10/20", 640.0, 225.0, 28.0, WHITE);
-                panel(340.0, 250.0, 600.0, 330.0, Color::new(0.10, 0.08, 0.16, 0.92));
-                text_center("DIFFICULTY", 640.0, 290.0, 30.0, LIGHTGRAY);
-                for (i, (d, label)) in [(Diff::Easy, "EASY"), (Diff::Medium, "MEDIUM"), (Diff::Hard, "HARD")]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let col = if diff == d { GOLD } else { DARK };
-                    if button(370.0 + i as f32 * 185.0, 305.0, 170.0, 56.0, label, col, true) {
+                if button(440.0, 345.0, 400.0, 70.0, "PLAY ONLINE", ORANGE, true) {
+                    error.clear();
+                    next = Some(Screen::Online);
+                }
+                if button(440.0, 440.0, 400.0, 70.0, "PROFILE", PLUM, true) {
+                    next = Some(Screen::Profile);
+                }
+            }
+            Screen::Profile => {
+                title("YOUR PROFILE");
+                back_panel();
+                name_f.ui(440.0, 280.0, 400.0, "PLAYER NAME", &typed, t);
+                server_f.ui(440.0, 390.0, 400.0, "ONLINE SERVER (HOST:PORT)", &typed, t);
+                let clean = net::clean_name(&name_f.text);
+                let ok = !name_f.text.trim().is_empty();
+                if button(540.0, 500.0, 200.0, 60.0, "SAVE", TEAL, ok) {
+                    name_f.text = clean;
+                    save_profile(&name_f.text, server_f.text.trim());
+                    next = Some(Screen::Menu);
+                }
+            }
+            Screen::Setup => {
+                fan(t);
+                title("Texas Hold'em vs AI  -  $1000 stack, blinds 10/20");
+                back_panel();
+                text_center("DIFFICULTY", 640.0, 260.0, 30.0, LIGHTGRAY);
+                for (i, (d, label)) in [(Diff::Easy, "EASY"), (Diff::Medium, "MEDIUM"), (Diff::Hard, "HARD")].into_iter().enumerate() {
+                    if button(370.0 + i as f32 * 185.0, 275.0, 170.0, 56.0, label, if diff == d { GOLD } else { DARK }, true) {
                         diff = d;
                     }
                 }
-                text_center("OPPONENTS", 640.0, 400.0, 30.0, LIGHTGRAY);
-                for k in 1..=3 {
-                    let col = if n_ai == k { GOLD } else { DARK };
-                    if button(455.0 + (k - 1) as f32 * 130.0, 415.0, 110.0, 56.0, &k.to_string(), col, true) {
+                text_center("OPPONENTS", 640.0, 370.0, 30.0, LIGHTGRAY);
+                for k in 1..=5 {
+                    if button(370.0 + (k - 1) as f32 * 110.0, 385.0, 95.0, 56.0, &k.to_string(), if n_ai == k { GOLD } else { DARK }, true) {
                         n_ai = k;
                     }
                 }
-                start |= button(520.0, 500.0, 240.0, 60.0, "DEAL ME IN", TEAL, true) || is_key_pressed(KeyCode::Enter);
+                if button(370.0, 500.0, 170.0, 60.0, "BACK", DARK, true) {
+                    next = Some(Screen::Menu);
+                }
+                start_local |= button(560.0, 500.0, 350.0, 60.0, "DEAL ME IN", TEAL, true) || is_key_pressed(KeyCode::Enter);
             }
-            Some(tb) => {
+            Screen::Online => {
+                title(&format!("SERVER  {}", server_f.text));
+                back_panel();
+                let send = |m: C2S, client: &mut Option<Client>, error: &mut String| {
+                    if client.is_none() {
+                        match Client::connect(server_f.text.trim()) {
+                            Ok(c) => *client = Some(c),
+                            Err(e) => *error = format!("CANNOT CONNECT: {e}").to_uppercase(),
+                        }
+                    }
+                    if let Some(c) = client.as_mut() {
+                        error.clear();
+                        c.send(&m);
+                    }
+                };
+                if button(440.0, 250.0, 400.0, 70.0, "CREATE ROOM", ORANGE, true) {
+                    send(C2S::Create { name: name_f.text.clone() }, &mut client, &mut error);
+                }
+                code_f.text = code_f.text.to_uppercase();
+                code_f.ui(440.0, 380.0, 250.0, "ROOM CODE", &typed, t);
+                let can_join = code_f.text.len() == 6;
+                if button(705.0, 380.0, 135.0, 56.0, "JOIN", TEAL, can_join) || (can_join && code_f.focused && is_key_pressed(KeyCode::Enter)) {
+                    send(C2S::Join { name: name_f.text.clone(), code: code_f.text.clone() }, &mut client, &mut error);
+                }
+                text_center(&error, 640.0, 480.0, 26.0, RED);
+                if button(540.0, 520.0, 200.0, 60.0, "BACK", DARK, true) {
+                    client = None;
+                    next = Some(Screen::Menu);
+                }
+            }
+            Screen::Lobby { code, players, host, you, note } => {
+                title("WAITING ROOM");
+                back_panel();
+                text_center("ROOM CODE", 640.0, 260.0, 26.0, LIGHTGRAY);
+                text_center(code, 640.0, 310.0, 64.0, GOLD);
+                for (i, p) in players.iter().enumerate() {
+                    let tag = match (i == *host, i == *you) {
+                        (true, true) => " (HOST, YOU)",
+                        (true, false) => " (HOST)",
+                        (false, true) => " (YOU)",
+                        _ => "",
+                    };
+                    let x = 420.0 + (i % 2) as f32 * 230.0;
+                    let y = 360.0 + (i / 2) as f32 * 34.0;
+                    draw_text(&format!("{}{}", p, tag), x, y, 26.0, if i == *you { TEAL } else { WHITE });
+                }
+                text_center(note, 640.0, 478.0, 24.0, GOLD);
+                text_center(&format!("{}/{} PLAYERS", players.len(), net::MAX_SEATS), 640.0, 505.0, 22.0, LIGHTGRAY);
+                if button(370.0, 520.0, 220.0, 60.0, "LEAVE", DARK, true) {
+                    if let Some(c) = client.as_mut() {
+                        c.send(&C2S::Leave);
+                    }
+                    client = None;
+                    next = Some(Screen::Online);
+                }
+                let is_host = host == you;
+                let label = if is_host { "START" } else { "WAITING FOR HOST" };
+                if button(610.0, 520.0, 300.0, 60.0, label, TEAL, is_host && players.len() >= 2) {
+                    if let Some(c) = client.as_mut() {
+                        c.send(&C2S::Start);
+                    }
+                }
+            }
+            Screen::Table => 'arm: {
+                let Some(tb) = &mut table else {
+                    next = Some(Screen::Menu);
+                    break 'arm;
+                };
+                let online = client.is_some();
                 update_fx(&mut fx, tb, t, dt);
                 let busy = fx.busy(t);
                 fx.sounds.retain(|&(at, snd)| at > t || {
@@ -583,150 +886,101 @@ async fn main() {
                     sfx::play(Snd::Turn);
                 }
                 was_my_turn = my_turn;
+                let timer = online.then(|| (turn_secs - (t - state_at)).max(0.0));
+                draw_table(tb, &fx, &tex, t, busy, timer);
 
-                // ---- table felt ----
-                draw_ellipse(640.0, 330.0, 545.0, 265.0, 0.0, INK);
-                draw_ellipse(640.0, 330.0, 530.0, 250.0, 0.0, Color::new(0.30, 0.15, 0.22, 1.0));
-                draw_ellipse(640.0, 330.0, 505.0, 228.0, 0.0, Color::new(0.06, 0.30, 0.30, 1.0));
-                for i in 0..5 {
-                    let x = 640.0 - 195.0 + i as f32 * 80.0;
-                    draw_rectangle_lines(x, 280.0, 70.0, 98.0, 2.0, Color::new(1.0, 1.0, 1.0, 0.15));
-                }
-                // the shoe
-                for k in 0..4 {
-                    let back = Slot { face: 52, pos: DECK - vec2(k as f32, k as f32 * 2.0), rot: 0.0, w: 56.0, flip: 0.0, alpha: 1.0, start: 0.0, launched: true };
-                    draw_slot(&back, &tex, t);
-                }
-
-                let pot = tb.pot();
-                if pot > 0 {
-                    for k in 0..(pot / 60).clamp(1, 6) {
-                        draw_chip(POT + vec2(-70.0, -8.0 - k as f32 * 4.0), [GOLD, RED, TEAL][k as usize % 3]);
+                if button(20.0, 20.0, 110.0, 44.0, "LEAVE", DARK, true) {
+                    if let Some(c) = client.as_mut() {
+                        c.send(&C2S::Leave);
                     }
-                    text_center(&format!("POT ${}", pot), 660.0, 250.0, 34.0, GOLD);
-                }
-
-                let playing = tb.hand_over.is_none();
-                for (k, &(px, py, ..)) in ai_seats(tb.players.len() - 1).iter().enumerate() {
-                    let i = k + 1;
-                    seat_panel(&tb.players[i], px, py, playing && !busy && tb.turn == i, tb.dealer == i, t);
-                }
-                let me = &tb.players[0];
-                seat_panel(me, ME_PANEL.0, ME_PANEL.1, playing && !busy && tb.turn == 0, tb.dealer == 0, t);
-
-                draw_fx_cards(&fx, &tex, t);
-
-                if me.live() && tb.board.len() >= 3 && !busy {
-                    let sc = poker::best(&[&me.hole[..], &tb.board[..]].concat());
-                    text_center(poker::hand_name(sc), 840.0, 520.0, 30.0, GOLD);
-                }
-
-                if let Some(msg) = tb.hand_over.as_ref().filter(|_| !busy) {
-                    // ---- hand result ----
+                    let was_online = client.take().is_some();
+                    table = None;
+                    next = Some(if was_online { Screen::Online } else { Screen::Menu });
+                } else if let Some(msg) = tb.hand_over.as_ref().filter(|_| !busy) {
                     let pulse = 1.0 + (t * 5.0).sin() * 0.04;
                     draw_rectangle(-20.0, 395.0, 1320.0, 50.0, Color::new(0.0, 0.0, 0.0, 0.55));
                     text_center(msg, 640.0, 430.0, 30.0 * pulse, GOLD);
                     let busted = tb.players[0].chips == 0;
                     let champion = tb.players[1..].iter().all(|p| p.chips == 0);
-                    if (busted || champion) && !ended {
-                        ended = true;
-                        sfx::play(if busted { Snd::Lose } else { Snd::Win });
-                    }
-                    if busted || champion {
-                        draw_rectangle(-20.0, -20.0, 1320.0, 760.0, Color::new(0.0, 0.0, 0.0, 0.5));
-                        let (title, col) = if busted { ("BUSTED", RED) } else { ("TABLE CLEARED!", GOLD) };
-                        text_center(title, 640.0, 330.0, 100.0 * pulse, col);
-                        if button(540.0, 640.0, 200.0, 56.0, "MENU", PLUM, true) {
-                            table = None;
+                    if online {
+                        // the server deals the next hand by itself
+                        if busted {
+                            text_center("BUSTED - WATCHING UNTIL THE GAME ENDS", 640.0, 680.0, 28.0, RED);
                         }
-                    } else if button(540.0, 640.0, 200.0, 56.0, "NEXT HAND", TEAL, true)
-                        || is_key_pressed(KeyCode::Enter)
-                    {
-                        tb.start_hand();
-                        ai_timer = 0.0;
+                    } else {
+                        if (busted || champion) && !ended {
+                            ended = true;
+                            sfx::play(if busted { Snd::Lose } else { Snd::Win });
+                        }
+                        if busted || champion {
+                            draw_rectangle(-20.0, -20.0, 1320.0, 760.0, Color::new(0.0, 0.0, 0.0, 0.5));
+                            let (title, col) = if busted { ("BUSTED", RED) } else { ("TABLE CLEARED!", GOLD) };
+                            text_center(title, 640.0, 330.0, 100.0 * pulse, col);
+                            if button(540.0, 640.0, 200.0, 56.0, "MENU", PLUM, true) {
+                                table = None;
+                                next = Some(Screen::Menu);
+                            }
+                        } else if button(540.0, 640.0, 200.0, 56.0, "NEXT HAND", TEAL, true) || is_key_pressed(KeyCode::Enter) {
+                            tb.start_hand();
+                            ai_timer = 0.0;
+                        }
                     }
-                } else if tb.hand_over.is_none() && tb.players[tb.turn].ai {
-                    if !busy {
+                } else if tb.hand_over.is_none() && tb.turn != 0 {
+                    // someone else's turn: local bots think here, online players act on their own screens
+                    if !online && !busy {
                         ai_timer += dt;
-                    }
-                    if ai_timer > 0.8 {
-                        let a = tb.decide();
-                        tb.act(a);
-                        ai_timer = 0.0;
+                        if ai_timer > 0.8 {
+                            let a = tb.decide();
+                            tb.act(a);
+                            ai_timer = 0.0;
+                        }
                     }
                 } else if tb.hand_over.is_none() {
-                    // ---- your turn ----
-                    let me = &tb.players[0];
-                    let ok = !busy;
-                    let to_call = tb.current_bet - me.bet;
-                    let max = me.chips + me.bet;
-                    let min = (tb.current_bet + tb.min_raise).min(max);
-                    let can_raise = ok && me.chips > to_call;
-                    raise_to = raise_to.clamp(min, max);
-                    let wheel = mouse_wheel().1;
-                    if wheel != 0.0 {
-                        raise_to = (raise_to + wheel.signum() as i32 * tb.bb).clamp(min, max);
-                    }
-                    let call_label = match to_call {
-                        0 => "CHECK".to_string(),
-                        c if c >= me.chips => "ALL IN".to_string(),
-                        c => format!("CALL {}", c),
-                    };
-                    let mut action = None;
-                    if button(330.0, 640.0, 150.0, 56.0, "FOLD", RED, ok) || (ok && is_key_pressed(KeyCode::F)) {
-                        action = Some(Action::Fold);
-                    }
-                    if button(495.0, 640.0, 200.0, 56.0, &call_label, TEAL, ok) || (ok && is_key_pressed(KeyCode::C)) {
-                        action = Some(Action::Call);
-                    }
-                    if button(710.0, 640.0, 50.0, 56.0, "-", DARK, can_raise) {
-                        raise_to = (raise_to - tb.bb).max(min);
-                    }
-                    let raise_label = if raise_to == max { "ALL IN".to_string() } else { format!("RAISE {}", raise_to) };
-                    if button(770.0, 640.0, 220.0, 56.0, &raise_label, ORANGE, can_raise)
-                        || (can_raise && is_key_pressed(KeyCode::R))
-                    {
-                        action = Some(Action::RaiseTo(raise_to));
-                    }
-                    if button(1000.0, 640.0, 50.0, 56.0, "+", DARK, can_raise) {
-                        raise_to = (raise_to + tb.bb).min(max);
-                    }
-                    if button(1065.0, 640.0, 170.0, 56.0, "ALL IN", PLUM, can_raise) {
-                        action = Some(Action::RaiseTo(max));
-                    }
-                    if let Some(a) = action {
-                        tb.act(a);
+                    if let Some(a) = controls(tb, &mut raise_to, !busy) {
+                        match client.as_mut() {
+                            Some(c) => c.send(&C2S::Act(a)),
+                            None => tb.act(a),
+                        }
                         ai_timer = 0.0;
                     }
                 }
                 draw_fx_overlay(&fx, t);
             }
         }
-        if start {
-            let mut tb = Table::new(diff, n_ai);
+        if let Some(n) = next {
+            screen = n;
+        }
+        if start_local {
+            let names: Vec<String> = std::iter::once(net::clean_name(&name_f.text))
+                .chain(BOT_NAMES[..n_ai].iter().map(|s| s.to_string()))
+                .collect();
+            let mut tb = Table::new(diff, &names, 1);
             tb.start_hand();
             table = Some(tb);
+            screen = Screen::Table;
             fx = Fx::default();
             ai_timer = 0.0;
             ended = false;
         }
 
-        let hint = if sfx::muted() { "M: SOUND OFF" } else { "M: SOUND ON" };
-        draw_text(hint, 1130.0, 24.0, 20.0, Color::new(1.0, 1.0, 1.0, 0.5));
-
-        // CRT scanlines
-        let mut y = -20.0;
-        while y < 740.0 {
-            draw_line(-20.0, y, 1300.0, y, 1.0, Color::new(0.0, 0.0, 0.0, 0.10));
-            y += 3.0;
-        }
-
+        continue_frame(t);
         if let Some(path) = &shot {
-            if t > std::env::var("NEON_SHOT_T").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0) {
+            if t > shot_at {
                 get_screen_data().export_png(path);
                 return;
             }
         }
         next_frame().await
+    }
+}
+
+/// Mute hint and CRT scanlines, drawn over everything.
+fn continue_frame(_t: f32) {
+    let hint = if sfx::muted() { "M: SOUND OFF" } else { "M: SOUND ON" };
+    draw_text(hint, 1130.0, 24.0, 20.0, Color::new(1.0, 1.0, 1.0, 0.5));
+    let mut y = -20.0;
+    while y < 740.0 {
+        draw_line(-20.0, y, 1300.0, y, 1.0, Color::new(0.0, 0.0, 0.0, 0.10));
+        y += 3.0;
     }
 }
