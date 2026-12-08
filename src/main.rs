@@ -1,10 +1,12 @@
 mod poker;
+mod sfx;
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
 use macroquad::prelude::*;
 use poker::{Action, Card, Diff, Player, Table};
+use sfx::Snd;
 
 const INK: Color = Color::new(0.12, 0.08, 0.18, 1.0);
 const TEAL: Color = Color::new(0.10, 0.65, 0.70, 1.0);
@@ -114,6 +116,7 @@ struct Slot {
     flip: f32, // 0 = back, 1 = face
     alpha: f32,
     start: f32, // time it leaves the deck
+    launched: bool,
 }
 
 struct Chip {
@@ -141,6 +144,7 @@ struct Fx {
     prev_last: Vec<String>,
     hand_no: u32,
     shake: f32,
+    sounds: Vec<(f32, Snd)>, // (when, what)
 }
 
 impl Fx {
@@ -154,7 +158,7 @@ impl Fx {
         self.slots.entry(key).or_insert_with(|| {
             let start = next.max(now);
             *next = start + 0.13;
-            Slot { face, pos: DECK, rot: rand::gen_range(-2.5, 2.5), w: 56.0, flip: 0.0, alpha: 1.0, start }
+            Slot { face, pos: DECK, rot: rand::gen_range(-2.5, 2.5), w: 56.0, flip: 0.0, alpha: 1.0, start, launched: false }
         })
     }
 }
@@ -173,6 +177,11 @@ fn steer(s: &mut Slot, to: Vec2, rot: f32, w: f32, face_up: bool, now: f32, dt: 
     if now < s.start {
         return false;
     }
+    if !s.launched {
+        s.launched = true;
+        sfx::play(Snd::Deal);
+    }
+    let was_up = s.flip > 0.5;
     s.pos.x = ease(s.pos.x, to.x, 9.0, dt);
     s.pos.y = ease(s.pos.y, to.y, 9.0, dt);
     s.rot = ease(s.rot, rot, 8.0, dt);
@@ -180,6 +189,9 @@ fn steer(s: &mut Slot, to: Vec2, rot: f32, w: f32, face_up: bool, now: f32, dt: 
     let landed = s.pos.distance(to) < 6.0;
     let goal = if face_up && landed { 1.0 } else if face_up { s.flip } else { 0.0 };
     s.flip = ease(s.flip, goal, 10.0, dt);
+    if !was_up && s.flip > 0.5 {
+        sfx::play(Snd::Flip);
+    }
     landed
 }
 
@@ -230,7 +242,11 @@ fn button(x: f32, y: f32, w: f32, h: f32, label: &str, col: Color, enabled: bool
     };
     panel(x, y + off, w, h, c);
     text_center(label, x + w / 2.0, y + off + h / 2.0 + 10.0, 30.0, WHITE);
-    hover && is_mouse_button_pressed(MouseButton::Left)
+    let clicked = hover && is_mouse_button_pressed(MouseButton::Left);
+    if clicked {
+        sfx::play(Snd::Click);
+    }
+    clicked
 }
 
 /// AI seat layout: (panel x, panel y, cards x, cards y).
@@ -338,6 +354,9 @@ fn update_fx(fx: &mut Fx, tb: &Table, now: f32, dt: f32) {
     if fx.hand_no != tb.hand_no {
         // sweep last hand's cards back into the deck, then deal fresh
         fx.hand_no = tb.hand_no;
+        if !fx.slots.is_empty() {
+            fx.sounds.push((now, Snd::Fold));
+        }
         fx.leaving.extend(fx.slots.drain().map(|(_, s)| s));
         fx.next_deal = now + 0.35;
         fx.prev_last = vec![String::new(); n];
@@ -361,6 +380,12 @@ fn update_fx(fx: &mut Fx, tb: &Table, now: f32, dt: f32) {
                 let (from, to) = if won { (POT + jitter, seat) } else { (seat, POT + jitter) };
                 let col = palette[(k as usize + i) % 4];
                 fx.chips.push(Chip { from, to, start: t0 + k as f32 * 0.04, col });
+                if k % 2 == 0 {
+                    fx.sounds.push((t0 + k as f32 * 0.04 + 0.5, Snd::Chip)); // on landing
+                }
+            }
+            if won && i == 0 {
+                fx.sounds.push((t0, Snd::Win));
             }
             if won {
                 fx.popups.push(Popup { text: format!("+{}", -d), pos: popup_at(seat), born: t0 + 0.3, col: GOLD });
@@ -379,6 +404,12 @@ fn update_fx(fx: &mut Fx, tb: &Table, now: f32, dt: f32) {
                 };
                 if last == "ALL IN" {
                     fx.shake = 0.5;
+                }
+                match last.as_str() {
+                    "CHECK" => fx.sounds.push((now, Snd::Check)),
+                    "FOLD" => fx.sounds.push((now, Snd::Fold)),
+                    "ALL IN" => fx.sounds.push((now, Snd::AllIn)),
+                    _ => {}
                 }
                 fx.popups.push(Popup { text: last.clone(), pos: popup_at(seat_center(i, n - 1)), born: now, col });
             }
@@ -424,6 +455,7 @@ fn update_fx(fx: &mut Fx, tb: &Table, now: f32, dt: f32) {
         steer(s, to, rot, w, up, now, dt);
     }
     for s in &mut fx.leaving {
+        s.launched = true;
         steer(s, DECK, 0.0, 56.0, false, now, dt);
         s.alpha = (s.pos.distance(DECK) / 120.0).clamp(0.0, 1.0);
     }
@@ -473,6 +505,7 @@ async fn main() {
     let bg = load_material(ShaderSource::Glsl { vertex: VERT, fragment: FRAG }, MaterialParams::default())
         .expect("background shader");
     let (_keep_alive, tex) = bake_cards();
+    sfx::init().await;
 
     // dev aid: NEON_SHOT=/path.png starts a game, saves a screenshot after a few seconds and quits
     let shot = std::env::var("NEON_SHOT").ok();
@@ -483,10 +516,15 @@ async fn main() {
     let mut fx = Fx::default();
     let mut raise_to = 0;
     let mut ai_timer = 0.0;
+    let mut was_my_turn = false;
+    let mut ended = false;
 
     loop {
         let dt = get_frame_time();
         let t = get_time() as f32;
+        if is_key_pressed(KeyCode::M) {
+            sfx::toggle_mute();
+        }
 
         fx.shake = (fx.shake - dt).max(0.0);
         let s = fx.shake * 14.0;
@@ -506,7 +544,7 @@ async fn main() {
                     let piv = vec2(640.0, 820.0);
                     let c = piv + vec2(a.sin(), -a.cos()) * 210.0;
                     let face = tex_index(Card { rank: 14 - k as u8, suit: (k % 4) as u8 });
-                    let slot = Slot { face, pos: c, rot: a, w: 90.0, flip: 1.0, alpha: 1.0, start: 0.0 };
+                    let slot = Slot { face, pos: c, rot: a, w: 90.0, flip: 1.0, alpha: 1.0, start: 0.0, launched: true };
                     draw_slot(&slot, &tex, t);
                 }
                 let wob = (t * 2.0).sin() * 6.0;
@@ -536,6 +574,15 @@ async fn main() {
             Some(tb) => {
                 update_fx(&mut fx, tb, t, dt);
                 let busy = fx.busy(t);
+                fx.sounds.retain(|&(at, snd)| at > t || {
+                    sfx::play(snd);
+                    false
+                });
+                let my_turn = tb.hand_over.is_none() && !busy && tb.turn == 0;
+                if my_turn && !was_my_turn {
+                    sfx::play(Snd::Turn);
+                }
+                was_my_turn = my_turn;
 
                 // ---- table felt ----
                 draw_ellipse(640.0, 330.0, 545.0, 265.0, 0.0, INK);
@@ -547,7 +594,7 @@ async fn main() {
                 }
                 // the shoe
                 for k in 0..4 {
-                    let back = Slot { face: 52, pos: DECK - vec2(k as f32, k as f32 * 2.0), rot: 0.0, w: 56.0, flip: 0.0, alpha: 1.0, start: 0.0 };
+                    let back = Slot { face: 52, pos: DECK - vec2(k as f32, k as f32 * 2.0), rot: 0.0, w: 56.0, flip: 0.0, alpha: 1.0, start: 0.0, launched: true };
                     draw_slot(&back, &tex, t);
                 }
 
@@ -581,6 +628,10 @@ async fn main() {
                     text_center(msg, 640.0, 430.0, 30.0 * pulse, GOLD);
                     let busted = tb.players[0].chips == 0;
                     let champion = tb.players[1..].iter().all(|p| p.chips == 0);
+                    if (busted || champion) && !ended {
+                        ended = true;
+                        sfx::play(if busted { Snd::Lose } else { Snd::Win });
+                    }
                     if busted || champion {
                         draw_rectangle(-20.0, -20.0, 1320.0, 760.0, Color::new(0.0, 0.0, 0.0, 0.5));
                         let (title, col) = if busted { ("BUSTED", RED) } else { ("TABLE CLEARED!", GOLD) };
@@ -657,7 +708,11 @@ async fn main() {
             table = Some(tb);
             fx = Fx::default();
             ai_timer = 0.0;
+            ended = false;
         }
+
+        let hint = if sfx::muted() { "M: SOUND OFF" } else { "M: SOUND ON" };
+        draw_text(hint, 1130.0, 24.0, 20.0, Color::new(1.0, 1.0, 1.0, 0.5));
 
         // CRT scanlines
         let mut y = -20.0;

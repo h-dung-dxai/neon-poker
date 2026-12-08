@@ -1,6 +1,6 @@
 # Neon Hold'em
 
-Game Texas Hold'em chơi đơn với AI, viết bằng Rust và [macroquad](https://github.com/not-fl3/macroquad). Nền xoáy pixel, vạch quét CRT; bài và chip có hiệu ứng chia, lật, bay.
+Game Texas Hold'em chơi đơn với AI, viết bằng Rust và [macroquad](https://github.com/not-fl3/macroquad). Nền xoáy pixel, vạch quét CRT; bài và chip có hiệu ứng chia, lật, bay. Toàn bộ âm thanh và nhạc nền được tổng hợp bằng code, không dùng file âm thanh.
 
 ![Neon Hold'em](docs/screenshot.png)
 
@@ -29,6 +29,7 @@ cargo run --release
 | Tăng cược | RAISE (chỉnh mức bằng `−` `+` hoặc lăn chuột) | `R` |
 | Cược hết tiền | ALL IN | |
 | Ván tiếp theo | NEXT HAND | `Enter` |
+| Bật/tắt âm thanh | | `M` |
 
 ## Độ khó AI
 
@@ -44,6 +45,7 @@ AI chia bài ngẫu nhiên nhiều lần (mô phỏng Monte Carlo) để ước 
 
 - [`src/poker.rs`](src/poker.rs): luật chơi, đánh giá bài, chia pot, AI và test. Không có code vẽ.
 - [`src/main.rs`](src/main.rs): giao diện, hiệu ứng, shader nền.
+- [`src/sfx.rs`](src/sfx.rs): tổng hợp hiệu ứng âm thanh và vòng nhạc nền.
 
 Chạy test:
 
@@ -55,5 +57,5 @@ Tự chụp màn hình (để kiểm tra giao diện): chạy `NEON_SHOT=out.png
 
 ## Giới hạn
 
-- Blind không tăng dần, chưa có âm thanh, chưa chơi mạng.
+- Blind không tăng dần, chưa chơi mạng.
 - All-in với số tiền nhỏ hơn mức tăng cược tối thiểu vẫn mở lại quyền tăng cược cho người khác (luật thật thì không).
