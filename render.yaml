@@ -1,0 +1,5 @@
+services:
+  - type: web
+    name: neon-poker-server
+    runtime: docker
+    plan: free

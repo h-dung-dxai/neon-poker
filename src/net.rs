@@ -1,8 +1,5 @@
-//! Online play: the wire protocol (one JSON message per line over TCP) and a client connection.
-use std::io::{BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+//! Online play: the wire protocol (one JSON message per WebSocket text frame) and a client connection.
 use std::sync::mpsc;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +8,16 @@ use crate::poker::{Action, Card, Table};
 pub const MAX_SEATS: usize = 6;
 pub const NAME_MAX: usize = 10;
 pub const CHAT_MAX: usize = 100;
-pub const DEFAULT_SERVER: &str = "127.0.0.1:7777";
+/// Set NEON_SERVER at build time (e.g. wss://my-server.onrender.com) to point a release at your server.
+pub const DEFAULT_SERVER: &str = match option_env!("NEON_SERVER") {
+    Some(s) if !s.is_empty() => s, // CI passes "" when the variable is unset
+    _ => "ws://127.0.0.1:7777",
+};
+
+/// Accepts a bare "host:port" too, for profiles saved before the WebSocket switch.
+pub fn ws_url(addr: &str) -> String {
+    if addr.contains("://") { addr.to_string() } else { format!("ws://{addr}") }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum C2S {
@@ -72,50 +78,143 @@ pub fn clean_name(s: &str) -> String {
     if n.is_empty() { "PLAYER".into() } else { n }
 }
 
+/// A server connection. Connecting happens in the background; failure arrives as S2C::Disconnected.
 pub struct Client {
-    stream: TcpStream,
+    out: mpsc::Sender<String>,
     rx: mpsc::Receiver<S2C>,
 }
 
 impl Client {
-    // shortcut: connects on the calling (UI) thread, freezing up to 3 s on a dead address
-    pub fn connect(addr: &str) -> std::io::Result<Client> {
-        let a = addr
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "bad address"))?;
-        let stream = TcpStream::connect_timeout(&a, Duration::from_secs(3))?;
-        stream.set_nodelay(true)?;
-        let reader = BufReader::new(stream.try_clone()?);
+    pub fn connect(addr: &str) -> Client {
+        let (out, out_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
+        sock::run(ws_url(addr), out_rx, tx);
+        Client { out, rx }
+    }
+
+    pub fn send(&mut self, m: &C2S) {
+        let _ = self.out.send(serde_json::to_string(m).expect("serialize")); // a dead socket shows up as Disconnected
+    }
+
+    pub fn poll(&self) -> Vec<S2C> {
+        #[cfg(target_arch = "wasm32")]
+        sock::pump();
+        self.rx.try_iter().collect()
+    }
+}
+// Dropping a Client drops `out`, which closes the socket.
+
+#[cfg(not(target_arch = "wasm32"))]
+mod sock {
+    use super::S2C;
+    use std::io::ErrorKind;
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+    use std::time::Duration;
+    use tungstenite::stream::MaybeTlsStream;
+    use tungstenite::{Error, Message};
+
+    pub fn run(url: String, out: Receiver<String>, tx: Sender<S2C>) {
         std::thread::spawn(move || {
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                if let Ok(msg) = serde_json::from_str(&line) {
-                    if tx.send(msg).is_err() {
-                        return;
+            if let Ok((mut ws, _)) = tungstenite::connect(url.as_str()) {
+                let tcp = match ws.get_ref() {
+                    MaybeTlsStream::Plain(s) => Some(s),
+                    MaybeTlsStream::NativeTls(s) => Some(s.get_ref()),
+                    _ => None,
+                };
+                if let Some(tcp) = tcp {
+                    let _ = tcp.set_nodelay(true);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_millis(30))); // so this loop can also send
+                }
+                'conn: loop {
+                    loop {
+                        match out.try_recv() {
+                            Ok(m) => {
+                                if ws.send(Message::text(m)).is_err() {
+                                    break 'conn;
+                                }
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                let _ = ws.close(None);
+                                break 'conn;
+                            }
+                        }
+                    }
+                    match ws.read() {
+                        Ok(Message::Text(t)) => {
+                            if let Ok(msg) = serde_json::from_str(t.as_str()) {
+                                let _ = tx.send(msg);
+                            }
+                        }
+                        Ok(Message::Close(_)) => break,
+                        Ok(_) => {}
+                        Err(Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                        Err(_) => break,
                     }
                 }
             }
             let _ = tx.send(S2C::Disconnected);
         });
-        Ok(Client { stream, rx })
-    }
-
-    pub fn send(&mut self, m: &C2S) {
-        let mut line = serde_json::to_string(m).expect("serialize");
-        line.push('\n');
-        let _ = self.stream.write_all(line.as_bytes()); // a dead socket shows up as Disconnected
-    }
-
-    pub fn poll(&self) -> Vec<S2C> {
-        self.rx.try_iter().collect()
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+#[cfg(target_arch = "wasm32")]
+mod sock {
+    //! One browser WebSocket at a time, driven from web/ws.js.
+    use super::S2C;
+    use std::cell::RefCell;
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+
+    extern "C" {
+        fn neon_ws_open(ptr: *const u8, len: usize);
+        fn neon_ws_send(ptr: *const u8, len: usize);
+        fn neon_ws_close();
+        /// Bytes in the next received message; -1 if none yet, -2 if the socket is closed.
+        fn neon_ws_next_len() -> i32;
+        fn neon_ws_take(ptr: *mut u8);
+    }
+
+    thread_local! {
+        static LINK: RefCell<Option<(Receiver<String>, Sender<S2C>)>> = const { RefCell::new(None) };
+    }
+
+    pub fn run(url: String, out: Receiver<String>, tx: Sender<S2C>) {
+        unsafe { neon_ws_open(url.as_ptr(), url.len()) };
+        LINK.with(|l| *l.borrow_mut() = Some((out, tx)));
+    }
+
+    pub fn pump() {
+        LINK.with(|l| {
+            let mut l = l.borrow_mut();
+            let Some((out, tx)) = l.as_ref() else { return };
+            loop {
+                match out.try_recv() {
+                    Ok(m) => unsafe { neon_ws_send(m.as_ptr(), m.len()) },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        unsafe { neon_ws_close() };
+                        *l = None;
+                        return;
+                    }
+                }
+            }
+            loop {
+                let n = unsafe { neon_ws_next_len() };
+                if n == -2 {
+                    let _ = tx.send(S2C::Disconnected);
+                    *l = None;
+                    return;
+                }
+                if n < 0 {
+                    return;
+                }
+                let mut buf = vec![0u8; n as usize];
+                unsafe { neon_ws_take(buf.as_mut_ptr()) };
+                if let Ok(msg) = serde_json::from_slice(&buf) {
+                    let _ = tx.send(msg);
+                }
+            }
+        });
     }
 }
 

@@ -1,7 +1,8 @@
 //! Room server for online play. Owns every table; clients only send actions.
-//! Usage: neon-server [bind address, default 0.0.0.0:7777]
+//! Usage: neon-server [bind address, default 0.0.0.0:$PORT or 0.0.0.0:7777]
+//! Speaks WebSocket, one JSON message per text frame, so browsers can connect.
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -11,10 +12,12 @@ use std::time::{Duration, Instant};
 use macroquad::rand;
 use neon_poker::net::{clean_chat, clean_name, view_for, C2S, MAX_SEATS, S2C};
 use neon_poker::poker::{Action, Diff, Table};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Error as WsError, Message};
 
 const TURN: Duration = Duration::from_secs(30);
 const BETWEEN_HANDS: Duration = Duration::from_secs(6);
-const MAX_LINE: u64 = 4096;
+const MAX_LINE: usize = 4096;
 const CHAT_GAP: Duration = Duration::from_millis(700); // anti-spam: min time between messages
 
 struct Seat {
@@ -35,7 +38,9 @@ struct Room {
 type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
 fn main() {
-    let addr = std::env::args().nth(1).unwrap_or_else(|| "0.0.0.0:7777".into());
+    // PORT is how hosts like Render tell the server where to listen
+    let port = std::env::var("PORT").unwrap_or_else(|_| "7777".into());
+    let addr = std::env::args().nth(1).unwrap_or_else(|| format!("0.0.0.0:{port}"));
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     rand::srand(seed as u64);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("cannot bind {addr}: {e}"));
@@ -57,28 +62,28 @@ fn main() {
 
 fn handle(stream: TcpStream, rooms: Rooms, id: u64) {
     let _ = stream.set_nodelay(true);
-    let Ok(mut w) = stream.try_clone() else { return };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10))); // a stalled handshake can't hold the thread
+    let cfg = WebSocketConfig::default().max_message_size(Some(MAX_LINE)).max_frame_size(Some(MAX_LINE));
+    let Ok(mut ws) = tungstenite::accept_with_config(stream, Some(cfg)) else { return };
+    // short reads let one thread both read the client and flush what other threads queued for it
+    let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(30)));
     let (tx, rx) = mpsc::channel::<S2C>();
-    thread::spawn(move || {
-        for msg in rx {
-            let mut line = serde_json::to_string(&msg).expect("serialize");
-            line.push('\n');
-            if w.write_all(line.as_bytes()).is_err() {
-                break;
-            }
-        }
-    });
-    let mut reader = BufReader::new(stream);
     let mut room: Option<String> = None;
     let mut last_chat = Instant::now() - CHAT_GAP;
-    loop {
-        let mut line = String::new();
-        match reader.by_ref().take(MAX_LINE).read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            _ if !line.ends_with('\n') => break, // over-long line: drop the client
-            _ => {}
+    'conn: loop {
+        for msg in rx.try_iter() {
+            if ws.send(Message::text(serde_json::to_string(&msg).expect("serialize"))).is_err() {
+                break 'conn;
+            }
         }
-        let Ok(msg) = serde_json::from_str::<C2S>(&line) else {
+        let line = match ws.read() {
+            Ok(Message::Text(t)) => t,
+            Ok(Message::Close(_)) => break,
+            Ok(_) => continue, // pings are answered inside tungstenite
+            Err(WsError::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(_) => break, // includes over-long messages
+        };
+        let Ok(msg) = serde_json::from_str::<C2S>(line.as_str()) else {
             let _ = tx.send(S2C::Error("BAD MESSAGE".into()));
             continue;
         };

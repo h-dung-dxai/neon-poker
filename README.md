@@ -22,11 +22,11 @@ Lần đầu mở game, bạn nhập **tên người chơi** và địa chỉ se
 Cần một máy chạy server mà mọi người chơi đều kết nối được:
 
 ```sh
-cargo run --release --bin neon-server              # mặc định lắng nghe 0.0.0.0:7777
+cargo run --release --bin neon-server              # mặc định lắng nghe 0.0.0.0:7777 (hoặc cổng trong biến PORT)
 cargo run --release --bin neon-server 0.0.0.0:9000 # chọn cổng khác
 ```
 
-1. Mỗi người chơi điền địa chỉ server (ví dụ `203.0.113.5:7777`) vào PROFILE.
+1. Mỗi người chơi điền địa chỉ server vào PROFILE, dạng WebSocket: `ws://203.0.113.5:7777`, hoặc `wss://...` nếu server có HTTPS (ví dụ trên Render). Nếu chỉ ghi `host:port` thì game tự hiểu là `ws://`.
 2. Chủ phòng bấm **CREATE ROOM** và nhận mã phòng 6 ký tự.
 3. Người khác nhập mã vào ô **ROOM CODE** rồi bấm **JOIN** (tối đa 6 người).
 4. Khi có từ 2 người trở lên, chủ phòng bấm **START**.
@@ -40,7 +40,24 @@ Cách hoạt động:
 - Khi chỉ còn một người có chip, cả phòng quay về phòng chờ để chơi lại.
 - **Chat:** trong phòng chờ có khung chat bên phải. Trong bàn, bấm `Enter` để gõ (`Enter` gửi, `Esc` huỷ). Tin nhắn hiện thành bong bóng thoại trên ghế người gửi, và 3 tin gần nhất hiện ở góc dưới trái. Gõ tiếng Việt có dấu bình thường; emoji và ký tự font không vẽ được sẽ bị lọc bỏ. Mỗi người gửi tối đa 100 ký tự một tin, và hai tin phải cách nhau ít nhất 0,7 giây.
 
-Server dùng TCP thuần, không mã hóa. Nếu chơi qua internet, máy chạy server phải mở cổng (port forward hoặc VPS).
+Server nói WebSocket, nên cả bản desktop lẫn bản web đều kết nối được.
+
+## Chơi trên web (deploy miễn phí)
+
+**1. Server lên Render (free):**
+
+1. Vào [render.com](https://render.com), đăng nhập bằng GitHub, chọn **New → Blueprint** rồi chọn repo này. Render đọc [`render.yaml`](render.yaml) và build từ [`Dockerfile`](Dockerfile).
+2. Khi deploy xong, bạn có địa chỉ dạng `https://neon-poker-server-xxxx.onrender.com`. Địa chỉ server cho game là địa chỉ đó với `https` đổi thành `wss`.
+
+Gói free sẽ ngủ nếu khoảng 15 phút không có ai kết nối. Người đầu tiên vào sau đó phải chờ khoảng 30–60 giây để server thức dậy. Nếu báo `DISCONNECTED`, bấm lại sau một lúc.
+
+**2. Game lên GitHub Pages (free):**
+
+1. Trên GitHub: **Settings → Pages → Source: GitHub Actions**.
+2. **Settings → Secrets and variables → Actions → Variables**: tạo biến `NEON_SERVER` = địa chỉ `wss://...` ở bước 1. Đây sẽ là server mặc định của bản web.
+3. Push lên `main` (hoặc chạy workflow **Deploy web build** bằng tay). Game có ở `https://<tên-github>.github.io/neon-poker/`.
+
+Build web trên máy: `cargo build --release --target wasm32-unknown-unknown --bin neon-poker`, rồi copy file `.wasm`, các file trong [`web/`](web/) và `mq_js_bundle.js` (lấy trong thư mục `js/` của crate macroquad) vào cùng một thư mục, và mở bằng một web server tĩnh bất kỳ.
 
 ## Luật chơi
 
@@ -73,9 +90,10 @@ AI chia bài ngẫu nhiên nhiều lần (mô phỏng Monte Carlo) để ước 
 ## Cấu trúc code
 
 - [`src/poker.rs`](src/poker.rs): luật chơi, đánh giá bài, chia pot, AI và test. Không có code vẽ.
-- [`src/net.rs`](src/net.rs): giao thức online (mỗi dòng một tin nhắn JSON) và kết nối phía client.
+- [`src/net.rs`](src/net.rs): giao thức online (mỗi frame WebSocket một tin nhắn JSON) và kết nối phía client (desktop và web).
 - [`src/bin/neon-server.rs`](src/bin/neon-server.rs): server phòng chơi.
 - [`src/main.rs`](src/main.rs): giao diện, hiệu ứng, shader nền.
+- [`web/`](web/): trang HTML và cầu nối WebSocket cho bản chạy trên trình duyệt.
 - [`src/sfx.rs`](src/sfx.rs): tổng hợp hiệu ứng âm thanh và vòng nhạc nền.
 
 Chạy test:
@@ -93,5 +111,6 @@ Game dùng font pixel [VT323](https://fonts.google.com/specimen/VT323), có đ�
 ## Giới hạn
 
 - Blind không tăng dần.
-- Online: không vào lại được ván đang chơi sau khi rớt mạng, không vào xem khi phòng đã bắt đầu, kết nối không mã hóa.
+- Online: không vào lại được ván đang chơi sau khi rớt mạng, không vào xem khi phòng đã bắt đầu. Kết nối chỉ được mã hóa khi dùng `wss://`.
+- Bản web không lưu hồ sơ: mỗi lần mở trang phải nhập lại tên.
 - All-in với số tiền nhỏ hơn mức tăng cược tối thiểu vẫn mở lại quyền tăng cược cho người khác (luật thật thì không).

@@ -1,0 +1,42 @@
+# Builds the browser version and publishes it to GitHub Pages on every push to main.
+name: Deploy web build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-unknown-unknown
+      - name: Build wasm
+        # repo variable NEON_SERVER (e.g. wss://neon-poker-server.onrender.com) becomes the default server
+        env:
+          NEON_SERVER: ${{ vars.NEON_SERVER }}
+        run: cargo build --release --target wasm32-unknown-unknown --bin neon-poker
+      - name: Assemble site
+        run: |
+          mkdir site
+          cp web/* site/
+          cp target/wasm32-unknown-unknown/release/neon-poker.wasm site/
+          cp "$(find ~/.cargo/registry/src -path '*macroquad-0.4*/js/mq_js_bundle.js' | head -1)" site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

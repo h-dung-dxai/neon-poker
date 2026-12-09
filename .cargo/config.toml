@@ -1,0 +1,3 @@
+# macroquad's JS functions are wasm imports; newer rustc no longer allows undefined symbols by default
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--allow-undefined"]

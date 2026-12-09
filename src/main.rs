@@ -841,7 +841,7 @@ async fn main() {
                 title("YOUR PROFILE");
                 back_panel();
                 name_f.ui(440.0, 280.0, 400.0, "PLAYER NAME", &typed, t);
-                server_f.ui(440.0, 390.0, 400.0, "ONLINE SERVER (HOST:PORT)", &typed, t);
+                server_f.ui(440.0, 390.0, 400.0, "ONLINE SERVER (WS:// OR WSS:// URL)", &typed, t);
                 let clean = net::clean_name(&name_f.text);
                 let ok = !name_f.text.trim().is_empty();
                 if button(540.0, 500.0, 200.0, 60.0, "SAVE", TEAL, ok) {
@@ -876,10 +876,7 @@ async fn main() {
                 back_panel();
                 let send = |m: C2S, client: &mut Option<Client>, error: &mut String| {
                     if client.is_none() {
-                        match Client::connect(server_f.text.trim()) {
-                            Ok(c) => *client = Some(c),
-                            Err(e) => *error = format!("CANNOT CONNECT: {e}").to_uppercase(),
-                        }
+                        *client = Some(Client::connect(server_f.text.trim()));
                     }
                     if let Some(c) = client.as_mut() {
                         error.clear();
